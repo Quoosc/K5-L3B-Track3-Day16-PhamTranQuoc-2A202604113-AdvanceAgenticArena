@@ -144,12 +144,13 @@ class BudgetPolicy(Middleware):
 
         key = " ".join(query.casefold().split())
         previous = ctx.state.setdefault("search_queries", set())
+        first_search = not previous
         repeated = key in previous
         previous.add(key)
-        question = ctx.question
-        if repeated or key == " ".join(question.casefold().split()):
-            focused = _focus_query(question, repeated)
+        if first_search or repeated:
+            focused = _focus_query(ctx.question, repeated)
             if focused and focused not in previous:
                 previous.add(focused)
+                ctx.state["focused_search_query"] = focused
                 args = {**args, "query": focused}
         return call(name, args)

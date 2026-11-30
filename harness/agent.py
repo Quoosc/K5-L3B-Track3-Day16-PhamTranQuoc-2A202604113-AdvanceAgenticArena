@@ -109,6 +109,7 @@ from dataclasses import dataclass, field
 
 from arena.model import (
     ARENA_SYSTEM_PROMPT,
+    ParsedOutput,
     TOOL_ERROR_PREFIX,
     is_degraded,
     parse_output,
@@ -522,6 +523,10 @@ class ReActAgent:
             ctx.step = step
 
             outbound = self.middleware.before_model(ctx, list(ctx.messages))
+            # The enhanced prompt path can read closely related search hits before a
+            # model commits to an answer based on snippets or only one policy source.
+            if self.system_prompt != ARENA_SYSTEM_PROMPT and self._read_priority_sources(ctx):
+                outbound = self.middleware.before_model(ctx, list(ctx.messages))
             response = self.middleware.wrap_model_call(ctx, self._call_model)(outbound)
             response = self.middleware.after_model(ctx, response)
 
@@ -646,6 +651,27 @@ class ReActAgent:
         return response
 
     # -- the tools -----------------------------------------------------
+
+    def _read_priority_sources(self, ctx: AgentContext) -> bool:
+        """Fetch a bounded set of suggested search hits through the usual tool hooks."""
+        sources = ctx.state.pop("priority_sources", ())
+        limit = ctx.max_tool_calls
+        if not sources or limit is None:
+            return False
+
+        attempted = ctx.state.setdefault("priority_fetches", set())
+        read = False
+        for doc_id in sources[:2]:
+            if ctx.tools.calls + 1 > limit - 1:
+                break
+            if doc_id in attempted:
+                continue
+            attempted.add(doc_id)
+            result = self._observe(ctx, ParsedOutput("action", tool="fetch_doc", args={"doc_id": doc_id}))
+            ctx.observations.append(result)
+            ctx.messages.append({"role": "user", "content": f"Nguồn {doc_id}:\n{result}"})
+            read = True
+        return read
 
     def _observe(self, ctx: AgentContext, parsed) -> str:
         """Run one tool call through the `wrap_tool_call` chain and turn
