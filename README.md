@@ -2,6 +2,8 @@
 
 Cuộc thi 120 phút tại lớp · Track 3 · VinUniversity
 
+[Kết quả chạy trọn 9 brief công khai với Qwen 2.5 7B và MockModel](BENCHMARK.md)
+
 > **Đọc theo thứ tự:** `README.md` (trang này — bức tranh tổng thể) → [`GUIDE.md`](GUIDE.md)
 > (hướng dẫn làm từng bước) → [`RUBRIC.md`](RUBRIC.md) (cách chấm điểm chi tiết) →
 > [`phases/README.md`](phases/README.md) (luyện tập khác chấm điểm thế nào).
