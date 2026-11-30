@@ -190,9 +190,9 @@ def main(argv=None) -> int:
                 "path": entry["_path"],
                 "brief_set": entry.get("brief_set", "?"),
                 "model": entry.get("model", "?"),
-                "mean_total": round(total, 2),
-                "baseline": round(baseline, 2),
-                "gap": round(gap, 2),
+                "mean_total": total,
+                "baseline": baseline,
+                "gap": gap,
                 "verdict": label,
                 "is_baseline": bool(entry.get("baseline") or entry.get("kind") == "baseline"),
                 "advisory": bool(entry.get("advisory")),
@@ -203,7 +203,7 @@ def main(argv=None) -> int:
         )
 
     payload = {
-        "baseline_total": round(baseline, 2),
+        "baseline_total": baseline,
         "baseline_source": source,
         "baseline_trusted": trusted,
         "gap_target": GAP_TARGET,
