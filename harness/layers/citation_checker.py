@@ -62,22 +62,55 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+def observed_lines(ctx) -> dict[str, set[str]]:
+    """Return only full lines read through fetch_doc, associated with their source."""
+    recorded = getattr(ctx, "fetched_lines", None)
+    if recorded is not None:
+        return recorded
+
+    # Manually constructed contexts may supply full observations instead of fetch records.
+    corpus = getattr(ctx, "corpus", None)
+    observed = getattr(ctx, "observed_text", "")
+    return {
+        doc.doc_id: set(doc.body.splitlines())
+        for doc in getattr(corpus, "docs", ())
+        if doc.body and doc.body in observed
+    }
+
+
+def citations_for(claims: list) -> list[str]:
+    return sorted({
+        claim["doc_id"]
+        for claim in claims
+        if isinstance(claim, dict) and isinstance(claim.get("doc_id"), str)
+        and claim["doc_id"].strip()
+    })
+
+
 class CitationChecker(Middleware):
     """Trỏ mỗi claim về đúng tài liệu thật sự chứa câu đó."""
 
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return {**report, "citations": []}
+
+        evidence = observed_lines(ctx)
+        checked = []
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if isinstance(text, str) and text.strip():
+                source = claim.get("doc_id")
+                if not isinstance(source, str) or not any(
+                    text in line for line in evidence.get(source, ())
+                ):
+                    source = next((
+                        doc_id for doc_id, lines in evidence.items()
+                        if any(text in line for line in lines)
+                    ), None)
+                    if source is not None:
+                        claim = {**claim, "doc_id": source}
+            checked.append(claim)
+        return {**report, "claims": checked, "citations": citations_for(checked)}

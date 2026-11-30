@@ -70,7 +70,88 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+from collections import Counter
+from itertools import combinations
+
+from harness.layers.citation_checker import citations_for, observed_lines
 from harness.middleware import Middleware
+
+INSUFFICIENT_EVIDENCE = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời."
+_JOIN = re.compile(r"(?<=\s)(?:và|nhưng|trong khi|còn|and|but|whereas)(?=\s)|;")
+_LIMIT = re.compile(
+    r"(?P<operator>tối đa|không quá|không vượt quá|tối thiểu|ít nhất|"
+    r"at most|no more than|at least)\s+(?P<value>\d+(?:[.,]\d+)?)"
+    r"\s*(?P<unit>[%\w]+)",
+    re.IGNORECASE,
+)
+_UPPER_LIMITS = {"tối đa", "không quá", "không vượt quá", "at most", "no more than"}
+_REQUIREMENT = re.compile(
+    r"\b(?P<operator>không cần|không phải|phải|bắt buộc|"
+    r"need not|not required to|must|required to)\s+(?P<action>[\w ]+)",
+    re.IGNORECASE,
+)
+_OPTIONAL = {"không cần", "không phải", "need not", "not required to"}
+_OBSOLETE = re.compile(r"\b(?:không còn hiệu lực|tài liệu đã lỗi thời|superseded)\b", re.IGNORECASE)
+
+
+def _supports(text: str, evidence: dict[str, set[str]]):
+    for doc_id, lines in evidence.items():
+        for line in sorted(lines):
+            if text in line:
+                yield doc_id, line
+
+
+def _phrases(text: str, size: int) -> set[tuple[str, ...]]:
+    words = re.findall(r"\w+", text.casefold())
+    return {tuple(words[i:i + size]) for i in range(len(words) - size + 1)}
+
+
+def _conflict(left: str, right: str) -> bool:
+    if _OBSOLETE.search(left) or _OBSOLETE.search(right):
+        return False
+    for first in _LIMIT.finditer(left):
+        for second in _LIMIT.finditer(right):
+            same_side = ((first["operator"].lower() in _UPPER_LIMITS)
+                         == (second["operator"].lower() in _UPPER_LIMITS))
+            if not same_side or first["unit"].lower() != second["unit"].lower():
+                continue
+            if float(first["value"].replace(",", ".")) == float(second["value"].replace(",", ".")):
+                continue
+            if _phrases(left[:first.start()][-120:], 3) & _phrases(right[:second.start()][-120:], 3):
+                return True
+
+    for first in _REQUIREMENT.finditer(left):
+        for second in _REQUIREMENT.finditer(right):
+            opposite = ((first["operator"].lower() in _OPTIONAL)
+                        != (second["operator"].lower() in _OPTIONAL))
+            if opposite and (_phrases(first["action"][:90], 3) & _phrases(second["action"][:90], 3)):
+                return True
+    return False
+
+
+def _split_conflict(text: str, evidence: dict[str, set[str]]) -> list[dict]:
+    for join in _JOIN.finditer(text):
+        left, right = text[:join.start()].strip(), text[join.end():].strip()
+        if min(len(left), len(right)) < 12:
+            continue
+        for left_id, left_line in _supports(left, evidence):
+            for right_id, right_line in _supports(right, evidence):
+                if left_id != right_id and _conflict(left_line, right_line):
+                    return [{"text": left, "doc_id": left_id}, {"text": right, "doc_id": right_id}]
+    return []
+
+
+def _conflicting_sources(first: dict, second: dict, evidence: dict[str, set[str]]) -> bool:
+    first_id, second_id = first["doc_id"], second["doc_id"]
+    if first_id == second_id:
+        return False
+    first_lines, second_lines = evidence.get(first_id, ()), evidence.get(second_id, ())
+    return any(
+        _conflict(left, right)
+        for left in first_lines if first["text"] in left
+        for right in second_lines if second["text"] in right
+    )
 
 
 class Critic(Middleware):
@@ -79,16 +160,47 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        raw = report.get("claims")
+        evidence = observed_lines(ctx)
+        candidates = []
+        for claim in raw if isinstance(raw, list) else []:
+            if not isinstance(claim, dict):
+                continue
+            text, doc_id = claim.get("text"), claim.get("doc_id")
+            if not isinstance(text, str) or not isinstance(doc_id, str) or not doc_id.strip():
+                continue
+            if not 12 <= len(" ".join(text.split())) <= 500:
+                continue
+            if next(_supports(text, evidence), None) is not None:
+                candidates.append({"text": text, "doc_id": doc_id})
+            else:
+                candidates.extend(_split_conflict(text, evidence))
+
+        kept = []
+        per_doc = Counter()
+        seen = set()
+        for claim in candidates:
+            text, doc_id = claim["text"], claim["doc_id"]
+            if text in seen or per_doc[doc_id] >= 4:
+                continue
+            kept.append(claim)
+            seen.add(text)
+            per_doc[doc_id] += 1
+            if len(kept) == 10:
+                break
+
+        clean = {**report, "claims": kept, "citations": citations_for(kept)}
+        if not kept:
+            clean.pop("verdict", None)
+            return {**clean, "abstain": True, "answer": INSUFFICIENT_EVIDENCE}
+
+        conflict = any(_conflicting_sources(a, b, evidence) for a, b in combinations(kept, 2))
+        abstain = conflict or report.get("abstain") is True
+        clean["abstain"] = abstain
+        if conflict:
+            clean.pop("verdict", None)
+            sides = "\n".join(f"• {claim['doc_id']} — {claim['text']}" for claim in kept)
+            clean["answer"] = f"Các tài liệu đã đọc nêu quy định khác nhau:\n{sides}\nChưa đủ căn cứ để chọn quy định áp dụng."
+        elif kept != raw or not isinstance(report.get("answer"), str) or not report["answer"].strip():
+            clean["answer"] = " ".join(claim["text"] for claim in kept)
+        return clean

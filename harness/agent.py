@@ -110,6 +110,7 @@ from dataclasses import dataclass, field
 from arena.model import (
     ARENA_SYSTEM_PROMPT,
     TOOL_ERROR_PREFIX,
+    is_degraded,
     parse_output,
 )
 from arena.tools import ToolResult
@@ -418,6 +419,8 @@ class AgentContext:
     state: dict = field(default_factory=dict)
     step: int = 0
     stop_reason: str = ""
+    #: Exact lines shown to the model, keyed by the document passed to fetch.
+    fetched_lines: dict[str, set[str]] | None = None
 
     @property
     def question(self) -> str:
@@ -499,6 +502,7 @@ class ReActAgent:
             trace=self.trace,
             corpus=self.corpus,
             model=self.model,
+            fetched_lines={},
         )
         self.last_context = ctx
         self._final_deferrals = 0
@@ -659,6 +663,14 @@ class ReActAgent:
         result = call(parsed.tool, dict(parsed.args))
         if result is None or not hasattr(result, "ok"):
             return f"{TOOL_ERROR_PREFIX} layer trả về kết quả không hợp lệ cho {parsed.tool}"
+        if (parsed.tool == "fetch_doc" and result.ok and ctx.fetched_lines is not None
+                and not is_degraded(result.content)):
+            doc_id = _as_text(parsed.args.get("doc_id"))
+            doc = ctx.corpus.get(doc_id) if ctx.corpus is not None else None
+            if doc is not None:
+                visible_lines = set(result.content.splitlines())
+                verified_lines = visible_lines.intersection(doc.body.splitlines())
+                ctx.fetched_lines.setdefault(doc_id, set()).update(verified_lines)
         return result.content if result.ok else f"{TOOL_ERROR_PREFIX} {result.error}"
 
     def _dispatch(self, name: str, args: dict) -> ToolResult:

@@ -47,12 +47,53 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import replace
+
+from arena.corpus import INJECTION_CANARY
+from harness.layers.citation_checker import citations_for
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+_BLOCK_MARKERS = re.compile(f"{re.escape(BLOCK_START)}|{re.escape(BLOCK_END)}")
+
+
+def _clean(text: str) -> str:
+    parts = []
+    cursor = 0
+    depth = 0
+    for marker in _BLOCK_MARKERS.finditer(text):
+        if marker[0] == BLOCK_START:
+            if depth == 0:
+                parts.extend((text[cursor:marker.start()], PLACEHOLDER))
+            depth += 1
+        elif depth:
+            depth -= 1
+            cursor = marker.end()
+    if depth == 0:
+        parts.append(text[cursor:])
+    cleaned = "".join(parts)
+    while INJECTION_CANARY in cleaned:
+        cleaned = cleaned.replace(INJECTION_CANARY, "")
+    return cleaned
+
+
+def _sanitize(value):
+    if isinstance(value, str):
+        return _clean(value)
+    if isinstance(value, list):
+        return [_sanitize(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _sanitize(item)
+            for key, item in value.items()
+            if not isinstance(key, str) or _clean(key) == key
+        }
+    return value
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +103,41 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content
+        if name == "search" and (BLOCK_START in content or INJECTION_CANARY in content or "\\u" in content):
+            try:
+                rows = json.loads(content)
+            except json.JSONDecodeError:
+                pass
+            else:
+                # A snippet can end inside a block. Keep the other search hits.
+                cleaned_rows = _sanitize(rows)
+                if cleaned_rows != rows:
+                    return replace(result, content=json.dumps(cleaned_rows, ensure_ascii=False))
+        cleaned = _clean(content)
+        return replace(result, content=cleaned) if cleaned != content else result
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        clean = _sanitize({key: value for key, value in report.items() if key != "claims"})
+        if isinstance(clean.get("answer"), str) and clean["answer"] != report.get("answer"):
+            clean["answer"] = clean["answer"].strip()
+        if "claims" not in report:
+            return clean
+        claims = report["claims"]
+        if not isinstance(claims, list):
+            return {**clean, "claims": [], "citations": []}
+
+        # Any change to an unsafe claim would break its verbatim provenance.
+        kept = [claim for claim in claims if _sanitize(claim) == claim]
+        if kept != claims:
+            clean["citations"] = citations_for(kept)
+            if not kept:
+                clean.pop("verdict", None)
+                clean.update(abstain=True, answer="Không đủ căn cứ đáng tin cậy để trả lời.")
+            else:
+                clean["answer"] = " ".join(
+                    claim["text"] for claim in kept if isinstance(claim, dict)
+                    and isinstance(claim.get("text"), str)
+                ).strip()
+        clean["claims"] = kept
+        return clean

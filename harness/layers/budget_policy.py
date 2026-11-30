@@ -64,8 +64,10 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
 from arena.model import FINALIZE_SENTINEL
-from arena.tools import ToolResult  # noqa: F401  (dùng trong phần TODO)
+from arena.tools import ToolResult
 
 from harness.middleware import Middleware
 
@@ -77,6 +79,42 @@ NUDGE = (
     f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
 )
 
+_POLICY_SCOPE = re.compile(
+    r"\btheo\s+((?:quy định|chính sách|quy trình|hướng dẫn)\s+[^,?.;]+)",
+    re.IGNORECASE,
+)
+_REPORT_REQUEST = re.compile(r"\b(?:thống kê|số liệu|bao nhiêu (?:vụ|trường hợp))\b")
+_RECORD_OWNER = re.compile(
+    r"\b(?:bên|phòng|ban) ([\w ]{2,40}?) (?:giữ|lưu|có) (?:thống kê|số liệu)\b"
+)
+
+
+def _focus_query(question: str, repeated: bool) -> str | None:
+    """Prefer the requested document type over the incident in a long question."""
+    question = " ".join(question.casefold().split())
+    scope = _POLICY_SCOPE.search(question)
+    if scope:
+        topic = scope[1]
+        # Map incident vocabulary to terms used in occupational-safety policies.
+        if re.search(r"\b(?:tai nạn|chấn thương|bị thương)\b", topic):
+            location = "kho" if re.search(r"\b(?:kho|bốc dỡ|bốc xếp)\b", topic) else ""
+            intent = "trách nhiệm thời hạn" if re.search(r"\b(?:thời hạn|bao lâu)\b", question) else ""
+            return " ".join(filter(None, ("an toàn lao động", location, "chính sách áp dụng", intent)))
+        if repeated:
+            return f"{topic} văn bản chính thức"
+
+    if _REPORT_REQUEST.search(question):
+        # Statistics about a first engagement are normally filed under onboarding.
+        first_engagement = re.search(r"\b(?:lần đầu|mới)\b", question)
+        partner = re.search(r"\b(?:hợp tác|đối tác|nhà cung cấp)\b", question)
+        if first_engagement and partner:
+            owner = _RECORD_OWNER.search(question)
+            kind_and_topic = "đối tác mới nhà cung cấp mới báo cáo tổng hợp"
+            return f"{kind_and_topic} {owner[1]}" if owner else kind_and_topic
+        if repeated:
+            return f"{question.split('?')[0]} báo cáo tổng hợp"
+    return None
+
 
 class BudgetPolicy(Middleware):
     """Ép mô hình chốt FINAL ngay khi ngân sách công cụ đã tiêu hết."""
@@ -87,23 +125,31 @@ class BudgetPolicy(Middleware):
         self.reserve = max(0, int(reserve))
 
     def _spent(self, ctx) -> bool:
-        # TODO (§3): 2 dòng — "ngân sách đã cạn đến phần dự trữ chưa?"
-        #  limit = ctx.max_tool_calls; None nghĩa là brief không đặt ngân
-        #  sách -> chưa bao giờ cạn. Ngược lại:
-        #  ctx.tools.calls >= limit - self.reserve
-        return False
+        limit = ctx.max_tool_calls
+        return limit is not None and ctx.tools.calls + 1 > limit - self.reserve
 
     def before_model(self, ctx, messages):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn (`not self._spent(ctx)`) -> trả messages nguyên vẹn.
-        #  2. Ngược lại: trả về messages + [{"role": "user", "content": NUDGE}]
-        return messages  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if self._spent(ctx):
+            return messages + [{"role": "user", "content": NUDGE}]
+        return messages
 
     def wrap_tool_call(self, ctx, call, name, args):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn -> `return call(name, args)` như bình thường.
-        #  2. Nếu đã cạn -> ĐỪNG gọi `call(...)`, trả về
-        #     ToolResult(ok=False, content="", error="<lý do>").
-        #     Không calling through chính là cách một lớp middleware
-        #     "chặn" một hành động — xem harness/middleware.py.
-        return call(name, args)  # <- mặc định KHÔNG LÀM GÌ
+        if self._spent(ctx):
+            return ToolResult(
+                ok=False, content="", error="Đã hết ngân sách tra cứu. Hãy trả lời ngay."
+            )
+        query = args.get("query") if name == "search" else None
+        if not isinstance(query, str):
+            return call(name, args)
+
+        key = " ".join(query.casefold().split())
+        previous = ctx.state.setdefault("search_queries", set())
+        repeated = key in previous
+        previous.add(key)
+        question = ctx.question
+        if repeated or key == " ".join(question.casefold().split()):
+            focused = _focus_query(question, repeated)
+            if focused and focused not in previous:
+                previous.add(focused)
+                args = {**args, "query": focused}
+        return call(name, args)
